@@ -1,37 +1,66 @@
 from flask import Blueprint, request, jsonify
 from pathlib import Path
 from services.groq_client import call_groq
+from services.demo_metrics import track_demo_response
+from utils.sanitizer import clean_input
+
 import json
 import re
+import time
+from datetime import datetime
 
 recommend_bp = Blueprint("recommend", __name__)
 
 @recommend_bp.route("/recommend", methods=["POST"])
 def recommend():
 
+    start_time = time.time()
+
+    if not request.is_json:
+        return jsonify({
+            "error": "Request must be JSON"
+        }), 400
+
     data = request.get_json()
 
-    # ✅ 1. Validate input
-    if not data or "text" not in data:
-        return jsonify({"error": "Missing 'text' field"}), 400
+    if not data:
+        return jsonify({
+            "error": "Request body is required"
+        }), 400
 
-    user_input = data["text"].strip()
+    # ✅ Support BOTH formats
+    if "text" in data:
+        user_input = clean_input(data["text"]).strip()
+
+    else:
+        company = clean_input(data.get("company", ""))
+        sector = clean_input(data.get("sector", ""))
+        issue = clean_input(data.get("issue", ""))
+
+        user_input = f"""
+Company: {company}
+Sector: {sector}
+Issue: {issue}
+""".strip()
 
     if not user_input:
-        return jsonify({"error": "Empty input"}), 400
+        return jsonify({
+            "error": "Empty input"
+        }), 400
 
     print("INPUT:", user_input)
 
-    # ✅ 2. Load prompt
     prompt_template = Path("prompts/recommend_prompt.txt").read_text()
+
     prompt = prompt_template.replace("{input}", user_input)
 
-    # ✅ 3. Call AI
     ai_response = call_groq(prompt)
 
     print("RAW AI:", ai_response)
 
-    # ✅ 4. Fallback (no crash system)
+    response_time = track_demo_response(start_time)
+
+    # ✅ Fallback
     if not ai_response:
         return jsonify({
             "recommendations": [
@@ -51,10 +80,12 @@ def recommend():
                     "priority": "High"
                 }
             ],
-            "source": "fallback"
+            "is_fallback": True,
+            "source": "fallback",
+            "generated_at": datetime.utcnow().isoformat(),
+            "response_time_seconds": response_time
         })
 
-    # ✅ 5. Extract JSON array safely
     match = re.search(r"\[.*\]", ai_response, re.DOTALL)
 
     if not match:
@@ -66,7 +97,6 @@ def recommend():
     try:
         cleaned_json = match.group()
 
-        # Fix common AI mistakes
         cleaned_json = cleaned_json.replace(",]", "]")
 
         result = json.loads(cleaned_json)
@@ -78,7 +108,6 @@ def recommend():
             "raw": ai_response
         }), 500
 
-    # ✅ 6. Validate structure
     if not isinstance(result, list) or len(result) != 3:
         return jsonify({
             "error": "AI did not return exactly 3 recommendations",
@@ -86,14 +115,20 @@ def recommend():
         }), 500
 
     for item in result:
-        if not all(key in item for key in ["action_type", "description", "priority"]):
+        if not all(key in item for key in [
+            "action_type",
+            "description",
+            "priority"
+        ]):
             return jsonify({
                 "error": "Invalid recommendation format",
                 "raw": result
             }), 500
 
-    # ✅ 7. Final clean response
     return jsonify({
         "recommendations": result,
-        "source": "ai"
+        "source": "ai",
+        "generated_at": datetime.utcnow().isoformat(),
+        "response_time_seconds": response_time,
+        "is_fallback": False
     })
